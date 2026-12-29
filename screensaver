@@ -1,0 +1,14 @@
+#!/bin/bash
+timeout -f 120m astroterm -Ccmub -s 1 -r 3.6 -i Trondheim
+# timeout -f 60m cmatrix -u 8
+# Exit status:
+#   124  if COMMAND times out, and --preserve-status is not specified
+#   125  if the timeout command itself fails
+#   126  if COMMAND is found but cannot be invoked
+#   127  if COMMAND cannot be found
+#   137  if COMMAND (or timeout itself) is sent the KILL (9) signal (128+9)
+#   -    the exit status of COMMAND otherwise
+# Only suspend if timeout actually occurred
+if [ $? -eq 124 ]; then
+    systemctl suspend
+fi

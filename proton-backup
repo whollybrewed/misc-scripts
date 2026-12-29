@@ -1,0 +1,566 @@
+#!/usr/bin/env python3
+"""Parallel Proton Drive backup with remote cleanup (Python 3.10+)."""
+
+import argparse
+from collections import deque
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from datetime import datetime, timedelta
+import fcntl
+import json
+import os
+import re
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+
+ITEMS = (
+    "EBooks",
+    "Libation",
+    "Comics",
+    "Videos",
+    "Music",
+    "Pictures",
+    "ROM",
+    "timetable.asc"
+)
+LIMITS = {
+    "max_jobs": (4, 16),
+    "full_scan_jobs": (4, 16),
+    "full_trash_jobs": (2, 8),
+    "full_trash_batch": (100, 200),
+}
+
+
+def options():
+    home = Path.home()
+    p = argparse.ArgumentParser(
+        prog="proton-backup.py",
+        usage="%(prog)s [options]",
+        description="Back up home libraries to Proton Drive.",
+        formatter_class=lambda prog: argparse.RawDescriptionHelpFormatter(
+            prog, width=88, max_help_position=29
+        ),
+        epilog=("Examples:\n"
+                "  proton-backup.py --dry-run --full-cleanup\n"
+                "  proton-backup.py --max-out"),
+        add_help=False,
+    )
+
+    mode = p.add_argument_group("Backup")
+    mode.add_argument("-h", "--help", action="help", help="Show this help")
+    mode.add_argument("-n", "--dry-run", action="store_true", help="Preview only")
+    mode.add_argument("-f", "--full-cleanup", action="store_true", help="Scan remote folders")
+    mode.add_argument("-m", "--max-out", action="store_true", help="Use maximum concurrency")
+
+    workers = p.add_argument_group("Performance")
+    purposes = {"max_jobs": "Parallel items", "full_scan_jobs": "Scans per item",
+                "full_trash_jobs": "Trash workers per item", "full_trash_batch": "Paths per trash call"}
+    for name, (default, maximum) in LIMITS.items():
+        flag = "--" + name.replace("_", "-")
+        aliases = ("-j", flag) if name == "max_jobs" else (flag,)
+        workers.add_argument(*aliases, type=int, metavar="N",
+                             help=f"{purposes[name]} ({default}; max {maximum})")
+
+    paths = p.add_argument_group("Paths and safety")
+    paths.add_argument("--allow-empty-source", action="store_true",
+                       help="Allow cleanup of empty folders")
+    paths.add_argument("--with-thumbnails", action="store_true",
+                       help="Generate thumbnails")
+    paths.add_argument("--local-dir", type=Path, default=home, metavar="PATH",
+                       help="Local backup root (default: home)")
+    paths.add_argument("--remote-dir", default="/my-files", metavar="PATH",
+                       help="Remote backup root (default: /my-files)")
+    paths.add_argument("--log-dir", type=Path, metavar="PATH",
+                       default=Path(os.getenv("XDG_STATE_HOME", home / ".local/state")) / "proton-backup",
+                       help="Log directory")
+    paths.add_argument("--keep-days", type=int, default=30, metavar="N",
+                       help="Keep run logs for N days (0: forever)")
+    paths.add_argument("--cache-root", type=Path, metavar="PATH",
+                       default=Path(os.getenv("XDG_CACHE_HOME", home / ".cache")) / "proton-backup",
+                       help="CLI cache directory")
+
+    a = p.parse_args()
+    if a.keep_days < 0:
+        p.error("--keep-days must be nonnegative")
+    for name, (default, maximum) in LIMITS.items():
+        value = getattr(a, name)
+        value = (maximum if a.max_out else default) if value is None else value
+        if not 1 <= value <= maximum:
+            p.error(f"--{name.replace('_', '-')} must be between 1 and {maximum}")
+        setattr(a, name, value)
+    for name in ("local_dir", "log_dir", "cache_root"):
+        setattr(a, name, getattr(a, name).expanduser().resolve())
+    parts = a.remote_dir.split("/")
+    if (len(parts) < 2 or parts[0] or any(not x or x in (".", "..") or
+        "\\" in x or "\0" in x for x in parts[1:])):
+        p.error("--remote-dir must be an absolute non-root path")
+    return a
+
+
+def organize_logs(root):
+    """Move legacy flat logs into dated run folders without overwriting."""
+    runs = root / "runs"
+    for file in root.iterdir():
+        if not file.is_file() or file.is_symlink():
+            continue
+        match = re.fullmatch(r"(\d{8}-\d{6})-(.+\.(?:log|json))", file.name)
+        if not match:
+            continue
+        stamp, name = match.groups()
+        folder = runs / stamp
+        target = folder / name
+        if target.exists():
+            print(f"WARNING: Cannot move legacy log: {file}", file=sys.stderr)
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        file.rename(target)
+
+
+def prune_logs(root, days):
+    if not days:
+        return
+    cutoff = datetime.now() - timedelta(days=days)
+    for folder in (root / "runs").glob("*"):
+        if not folder.is_dir() or folder.is_symlink():
+            continue
+        try:
+            stamp = folder.name[:15]
+            when = datetime.strptime(stamp, "%Y%m%d-%H%M%S")
+            if folder.name != stamp and not re.fullmatch(
+                    r"\d{8}-\d{6}-\d{6}", folder.name):
+                continue
+        except ValueError:
+            continue
+        if when < cutoff:
+            shutil.rmtree(folder)
+
+
+def elapsed(seconds):
+    seconds = int(seconds)
+    return f"{seconds // 3600:02}:{seconds // 60 % 60:02}:{seconds % 60:02}"
+
+
+def valid_name(name, single=False):
+    if (not isinstance(name, str) or not name or name.startswith("/") or
+        "\\" in name or "\0" in name or
+        any(x in ("", ".", "..") for x in name.split("/")) or
+        (single and "/" in name)):
+        raise ValueError(f"Unsafe path: {name!r}")
+    return name
+
+
+def inventory(root):
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError(f"Source unavailable: {root}")
+    found = {}
+
+    def visit(path, prefix=""):
+        with os.scandir(path) as entries:
+            for entry in entries:
+                rel = valid_name(f"{prefix}/{entry.name}" if prefix else entry.name)
+                if entry.is_symlink():
+                    found[rel] = "link"
+                elif entry.is_dir(follow_symlinks=False):
+                    found[rel] = "dir"
+                    visit(entry.path, rel)
+                else:
+                    found[rel] = "file" if entry.is_file(follow_symlinks=False) else "special"
+
+    visit(root)
+    return found
+
+
+class Manifest:
+    def __init__(self, path, local, remote):
+        self.path, self.local, self.remote = path, str(local.resolve()), remote
+
+    def read(self):
+        if not self.path.exists():
+            return None
+        obj = json.loads(self.path.read_text(encoding="utf-8"))
+        if (obj.get("format") != 1 or obj.get("local_root") != self.local or
+            obj.get("remote_root") != self.remote or not isinstance(obj.get("entries"), dict)):
+            raise ValueError("Invalid manifest or root mismatch")
+        for name, kind in obj["entries"].items():
+            valid_name(name)
+            if kind not in ("dir", "file", "link", "special"):
+                raise ValueError(f"Invalid manifest entry: {name}")
+        return obj["entries"]
+
+    def write(self, entries):
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        obj = {"format": 1, "local_root": self.local,
+               "remote_root": self.remote, "entries": entries}
+        name = None
+        try:
+            with tempfile.NamedTemporaryFile("w", encoding="utf-8", dir=self.path.parent,
+                                             delete=False) as f:
+                name = f.name
+                json.dump(obj, f, ensure_ascii=False, separators=(",", ":"))
+                f.write("\n")
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(name, self.path)
+        finally:
+            if name and os.path.exists(name):
+                os.unlink(name)
+
+
+class Cli:
+    def __init__(self, cache_root):
+        self.root, self.lock, self.running = cache_root, threading.Lock(), set()
+
+    def call(self, item, role, args, *, output=None, error=None, capture=False):
+        path = self.root / item / role
+        if role in ("scan", "trash"):
+            path /= threading.current_thread().name
+        path.mkdir(parents=True, exist_ok=True, mode=0o700)
+        env = dict(os.environ, PROTON_DRIVE_CACHE_DIR=str(path))
+        proc = subprocess.Popen(["proton-drive", "filesystem", *args], env=env,
+                                text=True, start_new_session=True,
+                                stdout=subprocess.PIPE if capture else output,
+                                stderr=subprocess.PIPE if capture else error)
+        with self.lock:
+            self.running.add(proc)
+        try:
+            out, err = proc.communicate()
+            return proc.returncode, out or "", err or ""
+        finally:
+            with self.lock:
+                self.running.discard(proc)
+
+    def stop(self):
+        with self.lock:
+            processes = list(self.running)
+        for proc in processes:
+            try:
+                os.killpg(proc.pid, signal.SIGTERM)
+            except ProcessLookupError:
+                pass
+
+
+def parse_listing(raw):
+    data = json.loads(raw)
+    if isinstance(data, dict) and data.get("ok") is True:
+        data = data.get("value")
+    if isinstance(data, dict):
+        for field in ("items", "nodes", "entries", "value"):
+            if field in data:
+                data = data[field]
+                break
+    if not isinstance(data, list):
+        raise ValueError("Unrecognized remote listing")
+    result, seen = [], set()
+    for row in data:
+        if not isinstance(row, dict):
+            raise ValueError("Malformed remote entry")
+        name, kind = row.get("name"), row.get("type")
+        if isinstance(name, dict) and name.get("ok") is True:
+            name = name.get("value")
+        if isinstance(kind, dict) and kind.get("ok") is True:
+            kind = kind.get("value")
+        valid_name(name, single=True)
+        if name in seen or kind not in ("file", "folder", "directory"):
+            raise ValueError(f"Duplicate name or unknown type: {name!r}")
+        seen.add(name)
+        result.append((name, "dir" if kind != "file" else "file"))
+    return result
+
+
+def minimal_roots(missing, current):
+    roots = set()
+    for rel in sorted(missing, key=lambda s: (s.count("/"), s)):
+        parents = ["/".join(rel.split("/")[:i]) for i in range(1, rel.count("/") + 1)]
+        if not any(p in roots or (p in current and current[p] != "dir") for p in parents):
+            roots.add(rel)
+    return sorted(roots)
+
+
+class Cleanup:
+    def __init__(self, item, source, remote, a, cli, stamp):
+        self.item, self.source, self.remote, self.a, self.cli = item, source, remote, a, cli
+        self.log = a.run_dir / f"{item}.log"
+        self.manifest = Manifest(a.log_dir / "manifests" / f"{item}.json", source, remote)
+        self.lock = threading.Lock()
+
+    def note(self, msg):
+        with self.lock:
+            print(msg, file=self.out, flush=True)
+
+    def listing(self, path):
+        for attempt in range(3):
+            code, out, err = self.cli.call(self.item, "scan", ["list", path, "--json"], capture=True)
+            if code == 0:
+                return parse_listing(out)
+            self.note(f"List retry {attempt + 1}/3: {path}: {(err or out)[:300]}")
+            if attempt < 2:
+                time.sleep(2 ** attempt)
+        raise RuntimeError(f"Remote listing failed: {path}")
+
+    def full_plan(self, current):
+        queue, active, plan = deque([(self.remote, "")]), {}, []
+        scanned = 0
+        with ThreadPoolExecutor(max_workers=self.a.full_scan_jobs, thread_name_prefix="scan") as pool:
+            while queue or active:
+                while queue and len(active) < self.a.full_scan_jobs:
+                    path, prefix = queue.popleft()
+                    active[pool.submit(self.listing, path)] = (path, prefix)
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in done:
+                    path, prefix = active.pop(future)
+                    scanned += 1
+                    for name, kind in future.result():
+                        rel = f"{prefix}/{name}" if prefix else name
+                        local = current.get(rel)
+                        if local is None:
+                            plan.append(rel)
+                        elif local == "dir" and kind == "dir":
+                            queue.append((f"{path}/{name}", rel))
+                        elif local != kind:
+                            self.note(f"Type mismatch; preserving: {rel}")
+        self.note(f"Listed {scanned} remote folders")
+        return plan
+
+    def trash(self, batch):
+        paths = [f"{self.remote}/{rel}" for rel in batch]
+        code, out, err = self.cli.call(self.item, "trash", ["trash", *paths], capture=True)
+        success = sum(x.lstrip().startswith("✔ ") for x in out.splitlines())
+        failed = any(x.lstrip().startswith("✘ ") for x in out.splitlines())
+        if code or failed or success != len(batch):
+            raise RuntimeError(f"Trash incomplete ({success}/{len(batch)}, exit {code}): "
+                               f"{(err or out)[:500]}")
+
+    def delete(self, plan, expected):
+        size = self.a.full_trash_batch
+        queue = deque(plan[i:i + size] for i in range(0, len(plan), size))
+        active, error = {}, None
+        with ThreadPoolExecutor(max_workers=self.a.full_trash_jobs, thread_name_prefix="trash") as pool:
+            while queue or active:
+                while queue and len(active) < self.a.full_trash_jobs and not error:
+                    batch = queue.popleft()
+                    active[pool.submit(self.trash, batch)] = batch
+                if not active:
+                    break
+                done, _ = wait(active, return_when=FIRST_COMPLETED)
+                for future in done:
+                    batch = active.pop(future)
+                    try:
+                        future.result()
+                        expected = {rel: kind for rel, kind in expected.items()
+                                    if not any(rel == x or rel.startswith(x + "/") for x in batch)}
+                        self.manifest.write(expected)
+                        self.note(f"Trashed {len(batch)} remote item(s)")
+                    except Exception as exc:
+                        error = error or exc
+        if error:
+            raise error
+
+    def run(self):
+        with self.log.open("a", encoding="utf-8") as self.out:
+            current = inventory(self.source)
+            if not current and not self.a.allow_empty_source:
+                raise ValueError("Empty source; use --allow-empty-source to permit cleanup")
+            previous = self.manifest.read()
+            if self.a.full_cleanup:
+                plan = self.full_plan(current)
+            elif previous is None:
+                plan = []
+                self.note("First run: manifest initialized; use --full-cleanup for remote-only files")
+            else:
+                plan = minimal_roots(set(previous) - set(current), current)
+            self.note(f"Remote-only: {len(plan)}")
+            if self.a.dry_run:
+                for rel in plan:
+                    self.note(f"WOULD TRASH: {self.remote}/{rel}")
+            else:
+                expected = dict(previous or {})
+                expected.update(current)
+                self.manifest.write(expected)
+                if plan:
+                    self.delete(plan, expected)
+                self.manifest.write(current)
+            return len(plan)
+
+
+class Progress:
+    def __init__(self):
+        self.done, self.stages, self.lock = 0, {}, threading.Lock()
+        self.tty = sys.stdout.isatty()
+        self.hidden = False
+
+    def stage(self, item, stage):
+        with self.lock:
+            self.stages[item] = stage
+
+    def remove(self, item):
+        with self.lock:
+            self.stages.pop(item, None)
+
+    def clear(self):
+        if self.tty:
+            print("\r\033[2K", end="", flush=True)
+
+    def cursor(self, hide):
+        if self.tty and self.hidden != hide:
+            print("\033[?25l" if hide else "\033[?25h", end="", flush=True)
+            self.hidden = hide
+
+    def line(self, msg):
+        width = 24
+        fill = self.done * width // len(ITEMS)
+        head = f"[{'#' * fill}{'-' * (width - fill)}] {self.done * 100 // len(ITEMS):3}% ({self.done}/{len(ITEMS)}) "
+        cols = shutil.get_terminal_size((80, 24)).columns if self.tty else 999
+        return head + msg[:max(0, cols - len(head) - 1)]
+
+    def event(self, msg):
+        self.clear()
+        print(self.line(msg), flush=True)
+
+    def animate(self, tick):
+        if not self.tty:
+            return
+        with self.lock:
+            stages = list(self.stages.items())
+        info = " | ".join(f"{i}:{s}" for i, s in stages)
+        self.cursor(True)
+        self.clear()
+        print(self.line(f"{len(stages)} active | {info} {'|/-\\'[tick % 4]}"), end="", flush=True)
+
+
+def tail(path):
+    try:
+        return "\n".join(path.read_text(encoding="utf-8", errors="replace").splitlines()[-15:])
+    except OSError:
+        return ""
+
+
+def backup(item, a, cli, ui, stamp):
+    source = a.local_dir / item
+    start = time.monotonic()
+    try:
+        if not a.dry_run:
+            ui.stage(item, "upload")
+            json_file = a.run_dir / f"{item}.json"
+            error_file = a.run_dir / f"{item}.log"
+            cmd = ["upload", str(source), a.remote_dir, "--folder-conflict-strategy", "merge",
+                   "--file-conflict-strategy", "create-new-revision", "--json"]
+            if not a.with_thumbnails:
+                cmd.append("--skip-thumbnails")
+            with json_file.open("w") as out, error_file.open("w") as err:
+                code, _, _ = cli.call(item, "upload", cmd, output=out, error=err)
+            if code:
+                raise RuntimeError(f"Upload exit {code}: {tail(error_file) or tail(json_file)}")
+            json_file.unlink(missing_ok=True)  # Keep JSON only on failure.
+        count = 0
+        if source.is_dir() and not source.is_symlink():
+            ui.stage(item, "cleanup")
+            try:
+                count = Cleanup(item, source, f"{a.remote_dir}/{item}", a, cli, stamp).run()
+            except Exception as exc:
+                with (a.run_dir / f"{item}.log").open("a", encoding="utf-8") as log:
+                    print(f"Cleanup failed: {exc}", file=log)
+                return item, "warning", 0, time.monotonic() - start, str(exc)
+        return item, "ok", count, time.monotonic() - start, ""
+    except Exception as exc:
+        return item, "failed", 0, time.monotonic() - start, str(exc)
+
+
+def main():
+    a = options()
+    a.log_dir.mkdir(parents=True, exist_ok=True)
+    a.cache_root.mkdir(parents=True, exist_ok=True)
+    with (a.log_dir / ".backup.lock").open("a+") as lock:
+        try:
+            fcntl.flock(lock.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            print("Another backup is running", file=sys.stderr)
+            return 1
+
+        organize_logs(a.log_dir)
+        if not a.dry_run:
+            prune_logs(a.log_dir, a.keep_days)
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f")
+        a.run_dir = a.log_dir / "runs" / stamp
+        a.run_dir.mkdir(parents=True, exist_ok=False)
+        cli, ui, start = Cli(a.cache_root), Progress(), time.monotonic()
+        failures, warnings, pending, active = 0, 0, deque(ITEMS), {}
+        print(f"Proton Drive backup: {datetime.now():%c} | jobs={a.max_jobs} | "
+              f"cleanup={'full' if a.full_cleanup else 'incremental'}"
+              f"{' | dry-run' if a.dry_run else ''}")
+
+        print(f"Logs: {a.run_dir}")
+
+        def interrupted(_signum, _frame):
+            cli.stop()
+            raise KeyboardInterrupt
+
+        previous = (signal.getsignal(signal.SIGINT), signal.getsignal(signal.SIGTERM))
+        signal.signal(signal.SIGINT, interrupted)
+        signal.signal(signal.SIGTERM, interrupted)
+        try:
+            with ThreadPoolExecutor(max_workers=a.max_jobs, thread_name_prefix="backup") as pool:
+                def launch():
+                    while pending and len(active) < a.max_jobs and not failures:
+                        item = pending.popleft()
+                        if not (a.local_dir / item).exists():
+                            ui.done += 1
+                            ui.event(f"SKIP {item}: missing")
+                        else:
+                            active[pool.submit(backup, item, a, cli, ui, stamp)] = item
+                            if not ui.tty:
+                                print(f"Started: {item}", flush=True)
+                launch()
+                tick = 0
+                while active:
+                    done, _ = wait(active, timeout=0.25, return_when=FIRST_COMPLETED)
+                    for future in done:
+                        item = active.pop(future)
+                        ui.remove(item)
+                        ui.done += 1
+                        try:
+                            _, status, count, seconds, error = future.result()
+                        except Exception as exc:
+                            status, count, seconds, error = "failed", 0, 0, str(exc)
+                        if status == "ok":
+                            ui.event(f"{'Checked' if a.dry_run else 'Done'}: {item} "
+                                     f"({elapsed(seconds)}), {count} remote-only")
+                            if a.dry_run:
+                                log = a.run_dir / f"{item}.log"
+                                if log.exists():
+                                    for line in log.read_text().splitlines():
+                                        if line.startswith("WOULD TRASH:"):
+                                            print(line)
+                        elif status == "warning":
+                            warnings += 1
+                            ui.event(f"WARNING: {item} cleanup incomplete ({elapsed(seconds)})")
+                            print(f"WARNING: {item}: {error}", file=sys.stderr)
+                        else:
+                            failures += 1
+                            ui.event(f"FAILED: {item} ({elapsed(seconds)})")
+                            print(f"ERROR: {item}: {error}", file=sys.stderr)
+                    launch()
+                    if active:
+                        ui.animate(tick)
+                        tick += 1
+        except KeyboardInterrupt:
+            cli.stop()
+            print("\nInterrupted", file=sys.stderr)
+            return 130
+        finally:
+            ui.clear()
+            ui.cursor(False)
+            signal.signal(signal.SIGINT, previous[0])
+            signal.signal(signal.SIGTERM, previous[1])
+        print(f"{'FAILED' if failures or warnings else 'Completed'} in "
+              f"{elapsed(time.monotonic() - start)} | errors={failures}, warnings={warnings}")
+        return int(bool(failures or warnings))
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
